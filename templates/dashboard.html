@@ -96,7 +96,7 @@
                         <td>{{ t.date.strftime('%Y-%m-%d') }}</td>
                         <td>{{ t.description }}</td>
                         <td>{{ t.category or "General" }}</td>
-                        <td>{{ Account.query.get(t.account_id).decrypt_all(session.get('decryption_key')).name }}</td>
+                        <td>{{ account_names[t.account_id] }}</td>
                         <td class="{{ t.type }}">
                             {% if t.type == 'credit' %}+{% else %}-{% endif %}
                             ₹{{ "{:,.2f}".format(t.amount) }}
@@ -116,9 +116,17 @@
     <div style="margin-top: 50px; padding: 20px;" class="glass">
         <h4 style="margin-bottom: 20px;">Secure Data Management</h4>
         <div style="display: flex; gap: 20px;">
-            <a href="{{ url_for('download_data') }}" style="color: var(--emerald-green); text-decoration: none; border: 1px solid var(--emerald-green); padding: 10px 20px; border-radius: 8px;">Download My Encrypted Data (JSON)</a>
-            <form action="{{ url_for('wipe_data') }}" method="POST" onsubmit="return confirm('WARNING: This will permanently delete ALL your records from our server. Proceed?')">
-                <button type="submit" style="background: transparent; border: 1px solid var(--error-red); color: var(--error-red); padding: 10px 20px;">Permanent Self-Destruct / Delete My Records</button>
+            <form method="POST" action="{{ url_for('download_data') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label>Confirm Special Key to export your plaintext account and transaction data</label>
+                <input type="password" name="special_key" required autocomplete="current-password">
+                <button type="submit">Download Plaintext JSON</button>
+            </form>
+            <form action="{{ url_for('wipe_data') }}" method="POST" onsubmit="return confirm('Delete your active vault and records? Backups may retain copies.')">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <label>Confirm Special Key to delete active records</label>
+                <input type="password" name="special_key" required autocomplete="current-password">
+                <button type="submit" style="background: transparent; border: 1px solid var(--error-red); color: var(--error-red); padding: 10px 20px;">Delete My Active Records</button>
             </form>
         </div>
     </div>

@@ -7,9 +7,9 @@
     <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
     <!-- Lucide Icons -->
-    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://unpkg.com/lucide@0.468.0/dist/umd/lucide.js" integrity="sha384-LtmWBcrD5iuFIR4sFphS8IiiaftkypL5dJzLKywbyd9ATLB7ZbPz3JYnI9nvXHkV" crossorigin="anonymous"></script>
     <!-- Chart.js -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.8/dist/chart.umd.js" integrity="sha384-sitkSLEO56SJYRloHWybrHos3JVvByQSlOZYJ1HiExytjxUlVOernDbpQcOgwtW8" crossorigin="anonymous"></script>
 </head>
 <body>
     <div class="container">
@@ -23,7 +23,10 @@
                 <a href="{{ url_for('add_emi') }}"><i data-lucide="repeat"></i> <span>Add EMI/Loan</span></a>
                 <a href="{{ url_for('upload_csv') }}"><i data-lucide="upload-cloud"></i> <span>Bulk Upload</span></a>
                 <a href="{{ url_for('profile') }}"><i data-lucide="settings"></i> <span>Settings</span></a>
-                <a href="{{ url_for('logout') }}"><i data-lucide="lock"></i> <span style="color: var(--error-red);">Lock</span></a>
+                <form method="POST" action="{{ url_for('logout') }}" style="display:inline;margin:0;">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button type="submit" style="background:none;color:var(--error-red);padding:0;">Lock</button>
+                </form>
             </nav>
         </header>
         {% endif %}

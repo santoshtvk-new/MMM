@@ -5,6 +5,7 @@
     <h3 style="margin-bottom: 25px;">Record Secure Transaction</h3>
     
     <form method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
             <label>Select Account</label>
             <select name="account_id" required>
@@ -46,7 +47,7 @@
                 <option value="">None (General Expense)</option>
                 {% for acc in accounts %}
                     {% for emi in acc.emis %}
-                    <option value="{{ emi.id }}">{{ emi.decrypt_all(session.get('decryption_key')).name }} ({{ acc.name }})</option>
+                    <option value="{{ emi.id }}">{{ emi.name }} ({{ acc.name }})</option>
                     {% endfor %}
                 {% endfor %}
             </select>

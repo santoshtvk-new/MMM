@@ -8,6 +8,7 @@
     </p>
     
     <form method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
             <label>Linked Account</label>
             <select name="account_id" required>

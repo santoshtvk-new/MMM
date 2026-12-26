@@ -5,6 +5,7 @@
     <h3 style="margin-bottom: 25px;">Account Settings</h3>
     
     <form method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
             <label>Financial Cycle Start (Salary Date)</label>
             <input type="number" name="salary_date" min="1" max="31" value="{{ user.salary_date or 1 }}" required>
@@ -16,7 +17,7 @@
         <div class="form-group" style="padding-top: 15px;">
             <p style="font-weight: 600; font-size: 0.95rem; margin-bottom: 10px;">Security & Privacy</p>
             <p style="font-size: 0.85rem; color: var(--text-gray);">
-                Your special key is not stored on this server. All data is encrypted at the application layer.
+                Your original Special Key is not stored. A temporary encrypted derived key is kept server-side while your vault is unlocked.
             </p>
         </div>
         

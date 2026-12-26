@@ -1,96 +1,130 @@
-from flask import render_template, request, redirect, url_for, flash, session, jsonify, send_file
-from app import app, db, mail
+from flask import render_template, request, redirect, url_for, flash, session, jsonify, abort
+from app import app, db
 from models import User, Account, Transaction, EMI, Expense, EncryptionService
-from flask_mail import Message
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError, OperationalError
+from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
+from calendar import monthrange
+from security import (get_current_user, get_decryption_key, require_auth, issue_session,
+                      revoke_session, verify_key, set_verifier, confirm_special_key,
+                      owned_account, owned_emi, throttle_auth)
 import hashlib
 import os
-import json
 import io
 import csv
 from datetime import datetime, timedelta
 
-# --- Security Helpers ---
+def money(value, allow_zero=False):
+    try:
+        amount = Decimal(value)
+        if (not amount.is_finite() or amount < 0 or (not allow_zero and amount == 0)
+                or amount > Decimal('999999999999.99') or amount != amount.quantize(Decimal('0.01'))):
+            raise ValueError
+        return amount.quantize(Decimal('0.01'))
+    except (InvalidOperation, ValueError, TypeError):
+        abort(400, 'Enter a valid amount with up to two decimal places.')
 
-def get_current_user():
-    user_id = session.get('user_id')
-    if not user_id:
-        return None
-    return User.query.get(user_id)
 
-def get_decryption_key():
-    return session.get('decryption_key')
+def integer(value, low=1, high=2**31-1):
+    try:
+        number = int(value)
+        if not low <= number <= high:
+            raise ValueError
+        return number
+    except (ValueError, TypeError):
+        abort(400, 'Invalid number.')
 
-def require_auth(f):
-    from functools import wraps
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        if 'user_id' not in session or 'decryption_key' not in session:
-            flash('Please unlock your account with your Email and Special Key.', 'info')
-            return redirect(url_for('lock_screen'))
-        # Guard against stale sessions pointing to deleted users (e.g. after DB reset)
-        if get_current_user() is None:
-            session.clear()
-            flash('Session expired or account not found. Please sign in again.', 'info')
-            return redirect(url_for('lock_screen'))
-        return f(*args, **kwargs)
-    return decorated_function
+
+def balance(account, key):
+    # Normalize old floating-point representation on write, without rewriting history.
+    try:
+        value = Decimal(EncryptionService.decrypt(account.balance_enc, key))
+        if not value.is_finite() or value < 0:
+            raise ValueError
+        return value.quantize(Decimal('0.01'), rounding=ROUND_HALF_EVEN)
+    except (ValueError, InvalidOperation, TypeError):
+        abort(409, 'Account balance could not be verified.')
+
+
+def save_balance(account, new_balance, key):
+    if new_balance < 0:
+        abort(400, 'Insufficient balance.')
+    # Compare encrypted snapshot to avoid lost updates from concurrent requests.
+    try:
+        result = db.session.execute(update(Account).where(
+            Account.id == account.id, Account.user_id == get_current_user().id,
+            Account.balance_enc == account.balance_enc).values(
+                balance_enc=EncryptionService.encrypt(new_balance, key)),
+            execution_options={'synchronize_session': False})
+        if result.rowcount != 1:
+            db.session.rollback()
+            abort(409, 'Balance changed. Reload and try again.')
+    except OperationalError:
+        db.session.rollback()
+        abort(409, 'Account busy. Reload before trying again.')
+
 
 def get_cycle_range(user):
-    """Calculate the start and end dates of the current financial cycle"""
     today = datetime.now()
-    salary_day = user.salary_date or 1
-    
-    if today.day >= salary_day:
-        start_date = datetime(today.year, today.month, salary_day)
-        if today.month == 12:
-            end_date = datetime(today.year + 1, 1, salary_day) - timedelta(seconds=1)
-        else:
-            end_date = datetime(today.year, today.month + 1, salary_day) - timedelta(seconds=1)
-    else:
-        if today.month == 1:
-            start_date = datetime(today.year - 1, 12, salary_day)
-        else:
-            start_date = datetime(today.year, today.month - 1, salary_day)
-        end_date = datetime(today.year, today.month, salary_day) - timedelta(seconds=1)
-    
-    return start_date, end_date
+    day = user.salary_date or 1
+    def boundary(year, month):
+        return datetime(year, month, min(day, monthrange(year, month)[1]))
+    current = boundary(today.year, today.month)
+    if today >= current:
+        y, m = (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
+        return current, boundary(y, m) - timedelta(microseconds=1)
+    y, m = (today.year - 1, 12) if today.month == 1 else (today.year, today.month - 1)
+    return boundary(y, m), current - timedelta(microseconds=1)
 
 # --- Routes ---
 
 @app.route('/lock', methods=['GET', 'POST'])
 def lock_screen():
     if request.method == 'POST':
-        email = request.form['email'].lower().strip()
-        special_key = request.form['special_key'].strip()
-        
+        throttle_auth()
+        email = request.form.get('email', '').lower().strip()
+        special_key = request.form.get('special_key', '').strip()
+        action = request.form.get('action', 'unlock')
+        if not email or '@' not in email or len(email) > 254 or not special_key or len(special_key) > 1024:
+            abort(400, 'Enter a valid email and Special Key.')
         email_hash = hashlib.sha256(email.encode()).hexdigest()
         user = User.query.filter_by(email_hash=email_hash).first()
-        
-        if not user:
-            # Create new user
-            salt = os.urandom(16)
-            user = User(email_hash=email_hash, salt=salt)
+        if action == 'register':
+            if user or len(special_key) < 12:
+                flash('Cannot create vault. Use Unlock for an existing vault, or choose a key of at least 12 characters.', 'danger')
+                return redirect(url_for('lock_screen'))
+            user = User(email_hash=email_hash, salt=os.urandom(16))
+            key = EncryptionService.derive_key(special_key, user.salt)
+            set_verifier(user, key)
             db.session.add(user)
-            db.session.commit()
-            flash('New account created securely!', 'success')
-        
-        # Derive encryption key from special key
-        key = EncryptionService.derive_key(special_key, user.salt)
-        
-        # Test decryption or just store (since we don't store key, any key "works" but data will be gibberish)
-        # To verify key, we'd need a known encrypted string. For now, simple session store.
-        session['user_id'] = user.id
-        session['decryption_key'] = key.decode()
-        session['user_email'] = email # For "Forgot Key"
-        session.permanent = True
-        
+            try:
+                db.session.flush()
+                issue_session(user, key)
+            except IntegrityError:
+                db.session.rollback()
+                session.clear()
+                flash('Cannot create vault.', 'danger')
+                return redirect(url_for('lock_screen'))
+        elif action == 'unlock':
+            # Derive even when no account exists to reduce timing differences.
+            key = EncryptionService.derive_key(special_key, user.salt if user else os.urandom(16))
+            if user is None or not verify_key(user, key):
+                revoke_session()
+                db.session.commit()
+                flash('Unable to unlock vault. Check your email and Special Key. Empty legacy vaults require administrator-assisted migration.', 'danger')
+                return redirect(url_for('lock_screen'))
+            if not user.key_verifier:
+                set_verifier(user, key)
+            issue_session(user, key)
+        else:
+            abort(400)
         return redirect(url_for('dashboard'))
-    
     return render_template('lock_screen.html')
 
-@app.route('/logout')
+@app.route('/logout', methods=['POST'])
 def logout():
-    session.clear()
+    revoke_session()
+    db.session.commit()
     flash('Account locked and session cleared.', 'info')
     return redirect(url_for('lock_screen'))
 
@@ -128,7 +162,9 @@ def dashboard():
             if emi.show_on_dashboard:
                 e = emi.decrypt_all(key)
                 # Sum linked transactions to find paid principal
-                linked_paid = sum(t.decrypt_all(key).amount for t in emi.linked_transactions if t.type == 'debit')
+                linked_paid = sum(td.amount for t in emi.linked_transactions
+                                  if t.account.user_id == user.id
+                                  for td in [t.decrypt_all(key)] if td.type == 'debit')
                 
                 if e.total_principal > 0:
                     percent = min(100, (linked_paid / e.total_principal) * 100)
@@ -140,7 +176,6 @@ def dashboard():
                         'percent': round(percent, 1)
                     })
 
-    # Alert Logic
     # Alert Logic: Find EMIs due tomorrow or future transactions
     alerts = []
     today_dt = datetime.now()
@@ -180,7 +215,7 @@ def dashboard():
                            loan_progress=loan_progress,
                            start_date=start_date.strftime('%d %b'),
                            end_date=end_date.strftime('%d %b'),
-                           Account=Account)
+                           account_names={a.id: a.name for a in accounts})
 
 @app.route('/add_account', methods=['GET', 'POST'])
 @require_auth
@@ -194,7 +229,7 @@ def add_account():
             name_enc=EncryptionService.encrypt(request.form['name'], key),
             bank_name_enc=EncryptionService.encrypt(request.form['bank_name'], key),
             account_type_enc=EncryptionService.encrypt(request.form['account_type'], key),
-            balance_enc=EncryptionService.encrypt(request.form['initial_balance'], key)
+            balance_enc=EncryptionService.encrypt(money(request.form['initial_balance'], allow_zero=True), key)
         )
         db.session.add(new_acc)
         db.session.commit()
@@ -207,101 +242,62 @@ def add_account():
 def add_transaction():
     user = get_current_user()
     key = get_decryption_key()
-    accounts = [a.decrypt_all(key) for a in user.accounts]
-    
     if request.method == 'POST':
-        acc_id = int(request.form['account_id'])
-        amount = float(request.form['amount'])
-        t_type = request.form['type'] # credit/debit
-        desc = request.form['description']
-        cat = request.form.get('category', 'General')
-        dest_acc_id = request.form.get('transfer_to_account_id')
-        t_date_str = request.form.get('date')
-        t_date = datetime.strptime(t_date_str, '%Y-%m-%d') if t_date_str else datetime.now()
-        
-        # Handle account-to-account transfer
-        is_transfer = False
-        if dest_acc_id and dest_acc_id != "":
-            dest_acc_id = int(dest_acc_id)
-            is_transfer = True
-            dest_acc = Account.query.get(dest_acc_id)
-            # Create credit in dest
-            credit_t = Transaction(
-                account_id=dest_acc.id,
+        src = owned_account(integer(request.form.get('account_id')))
+        amount = money(request.form.get('amount'))
+        t_type = request.form.get('type')
+        if t_type not in ('credit', 'debit'):
+            abort(400, 'Invalid transaction type.')
+        try:
+            t_date = datetime.strptime(request.form['date'], '%Y-%m-%d') if request.form.get('date') else datetime.now()
+        except ValueError:
+            abort(400, 'Invalid transaction date.')
+        dest_id = request.form.get('transfer_to_account_id')
+        dest = owned_account(integer(dest_id)) if dest_id else None
+        emi_id = request.form.get('emi_id')
+        emi = owned_emi(integer(emi_id)) if emi_id else None
+        if dest and (dest.id == src.id or t_type != 'debit' or emi):
+            abort(400, 'Transfers must be debits to a different owned account, without an EMI link.')
+        if emi and t_type != 'debit':
+            abort(400, 'Only debits can be linked to an EMI.')
+        new_balance = balance(src, key) + (amount if t_type == 'credit' else -amount)
+        if new_balance < 0:
+            flash('Transaction rejected: insufficient balance.', 'danger')
+            return redirect(url_for('add_transaction'))
+        save_balance(src, new_balance, key)
+        if dest:
+            save_balance(dest, balance(dest, key) + amount, key)
+            db.session.add(Transaction(account_id=dest.id,
                 amount_enc=EncryptionService.encrypt(amount, key),
                 type_enc=EncryptionService.encrypt('credit', key),
-                description_enc=EncryptionService.encrypt(f"Transfer from {Account.query.get(acc_id).decrypt_all(key).name}", key),
+                description_enc=EncryptionService.encrypt('Internal transfer', key),
                 category_enc=EncryptionService.encrypt('Transfer', key),
-                is_transfer=True,
-                transfer_to_account_id=acc_id,
-                date=t_date
-            )
-            db.session.add(credit_t)
-            # Update dest balance
-            dest_acc.balance_enc = EncryptionService.encrypt(dest_acc.decrypt_all(key).balance + amount, key)
-        
-        # Create transaction in source
-        new_t = Transaction(
-            account_id=acc_id,
+                is_transfer=True, transfer_to_account_id=src.id, date=t_date))
+        db.session.add(Transaction(account_id=src.id,
             amount_enc=EncryptionService.encrypt(amount, key),
             type_enc=EncryptionService.encrypt(t_type, key),
-            description_enc=EncryptionService.encrypt(desc, key),
-            category_enc=EncryptionService.encrypt(cat, key),
-            is_transfer=is_transfer,
-            transfer_to_account_id=dest_acc_id if is_transfer else None,
-            date=t_date
-        )
-        db.session.add(new_t)
-        
-        # Update source balance
-        src_acc = Account.query.get(acc_id)
-        current_bal = src_acc.decrypt_all(key).balance
-        new_bal = current_bal + amount if t_type == 'credit' else current_bal - amount
-        
-        # Strict Non-Negative Check
-        if new_bal < 0:
-            flash(f"Transaction rejected: Insufficient balance in {src_acc.name}. You cannot have a negative balance.", "danger")
-            return redirect(url_for('add_transaction'))
-            
-        src_acc.balance_enc = EncryptionService.encrypt(new_bal, key)
-        
-        # Link to EMI if provided
-        emi_id = request.form.get('emi_id')
-        if emi_id:
-            new_t.emi_id = int(emi_id)
-            
+            description_enc=EncryptionService.encrypt(request.form.get('description', ''), key),
+            category_enc=EncryptionService.encrypt(request.form.get('category', 'General'), key),
+            is_transfer=dest is not None, transfer_to_account_id=dest.id if dest else None,
+            emi_id=emi.id if emi else None, date=t_date))
         db.session.commit()
         flash('Transaction recorded securely.', 'success')
         return redirect(url_for('dashboard'))
-        
+    accounts = [a.decrypt_all(key) for a in user.accounts]
+    for account in accounts:
+        for emi in account.emis:
+            emi.decrypt_all(key)
     return render_template('add_transaction.html', accounts=accounts, today=datetime.now().strftime('%Y-%m-%d'))
 
 @app.route('/forgot_key')
 def forgot_key():
-    email = session.get('user_email')
-    if not email:
-        flash('Email context lost. Please enter your email in the lock screen first.', 'warning')
-        return redirect(url_for('lock_screen'))
-    
-    # In a real app, we'd need to have stored the key securely or a recovery mechanism.
-    # User said "key will be sent to mail for retrieving them". 
-    # Since we use Zero-Knowledge, we DON'T store the key.
-    # However, for this requirement, I will add a "Recovery Hint" or just inform them.
-    # WAIT: If I want to support this, I'd need to store the key encrypted with a master server key.
-    # OR, assume the user handles their key and we just provide a placeholder for now.
-    # BETTER: The user said "inform users that all your bank data will be encoded using the same key and only be retrieved using it. incase they forget, key will be sent to mail for retrieving them."
-    # This implies I SHOULD store it or a secondary key.
-    # I'll implement a simple "Key Hint" email or just send a reminder to keep it safe.
-    
-    msg = Message("Security Key Recovery", recipients=[email])
-    msg.body = "Your data is encrypted with your Special Key. We do not store this key on our servers for your security. However, we recommend using a password manager to keep it safe."
-    # mail.send(msg)
-    flash('Instructions sent to your email.', 'info')
+    flash('Your original Special Key is required to decrypt your records. No recovery email is available; check your password manager or secure backup.', 'info')
     return redirect(url_for('lock_screen'))
 
-@app.route('/download_data')
+@app.route('/download_data', methods=['POST'])
 @require_auth
 def download_data():
+    confirm_special_key()
     user = get_current_user()
     key = get_decryption_key()
     
@@ -325,16 +321,19 @@ def download_data():
             acc_data['transactions'].append({'amount': td.amount, 'type': td.type, 'desc': td.description, 'date': td.date.isoformat()})
         data['accounts'].append(acc_data)
         
-    return jsonify(data)
+    response = jsonify(data)
+    response.headers['Content-Disposition'] = 'attachment; filename=mmm-plaintext.json'
+    return response
 
 @app.route('/wipe_data', methods=['POST'])
 @require_auth
 def wipe_data():
+    confirm_special_key()
     user = get_current_user()
     db.session.delete(user)
     db.session.commit()
     session.clear()
-    flash('All your records have been permanently deleted.', 'danger')
+    flash('Your active vault and records have been deleted. Backup retention may differ.', 'danger')
     return redirect(url_for('lock_screen'))
 
 @app.route('/add_emi', methods=['GET', 'POST'])
@@ -345,16 +344,21 @@ def add_emi():
     accounts = [a.decrypt_all(key) for a in user.accounts]
     
     if request.method == 'POST':
+        frequency = request.form.get('frequency')
+        if frequency not in ('monthly', 'yearly'):
+            abort(400, 'Invalid frequency.')
+        if frequency == 'yearly' and not request.form.get('yearly_month'):
+            abort(400, 'Select a yearly deduction month.')
         new_emi = EMI(
-            account_id=int(request.form['account_id']),
+            account_id=owned_account(integer(request.form.get('account_id'))).id,
             name_enc=EncryptionService.encrypt(request.form['name'], key),
-            amount_enc=EncryptionService.encrypt(request.form['amount'], key),
-            due_date_enc=EncryptionService.encrypt(request.form['due_date'], key),
+            amount_enc=EncryptionService.encrypt(money(request.form.get('amount')), key),
+            due_date_enc=EncryptionService.encrypt(integer(request.form.get('due_date'), 1, 31), key),
             type_enc=EncryptionService.encrypt(request.form['type'], key),
-            frequency=request.form['frequency'],
-            yearly_month=int(request.form.get('yearly_month')) if request.form.get('yearly_month') else None,
-            total_principal_enc=EncryptionService.encrypt(request.form.get('total_principal', '0'), key),
-            total_tenure_enc=EncryptionService.encrypt(request.form.get('total_tenure', '0'), key),
+            frequency=frequency,
+            yearly_month=integer(request.form.get('yearly_month'), 1, 12) if request.form.get('yearly_month') else None,
+            total_principal_enc=EncryptionService.encrypt(money(request.form.get('total_principal') or '0', allow_zero=True), key),
+            total_tenure_enc=EncryptionService.encrypt(integer(request.form.get('total_tenure') or '0', 0), key),
             show_on_dashboard=request.form.get('show_on_dashboard') == 'true'
         )
         db.session.add(new_emi)
@@ -373,11 +377,11 @@ def add_expense():
     
     if request.method == 'POST':
         new_exp = Expense(
-            account_id=int(request.form['account_id']),
+            account_id=owned_account(integer(request.form.get('account_id'))).id,
             name_enc=EncryptionService.encrypt(request.form['name'], key),
-            amount_enc=EncryptionService.encrypt(request.form['amount'], key),
+            amount_enc=EncryptionService.encrypt(money(request.form.get('amount')), key),
             type_enc=EncryptionService.encrypt(request.form['type'], key),
-            due_date_enc=EncryptionService.encrypt(request.form.get('due_date'), key)
+            due_date_enc=EncryptionService.encrypt(integer(request.form.get('due_date'), 1, 31) if request.form.get('due_date') else None, key)
         )
         db.session.add(new_exp)
         db.session.commit()
@@ -389,7 +393,7 @@ def add_expense():
 def profile():
     user = get_current_user()
     if request.method == 'POST':
-        user.salary_date = int(request.form['salary_date'])
+        user.salary_date = integer(request.form.get('salary_date'), 1, 31)
         db.session.commit()
         flash('Profile updated successfully.', 'success')
         return redirect(url_for('dashboard'))
@@ -400,50 +404,37 @@ def profile():
 def upload_csv():
     user = get_current_user()
     key = get_decryption_key()
-    accounts = [a.decrypt_all(key) for a in user.accounts]
-    
     if request.method == 'POST':
-        f = request.files['file']
-        acc_id = int(request.form['account_id'])
-        stream = io.StringIO(f.stream.read().decode("UTF8"), newline=None)
-        reader = csv.DictReader(stream)
-        
-        count = 0
-        for row in reader:
-            try:
-                # Row format: Date, Description, Amount, Type, Category
-                date_str = row['Date']
-                t_date = datetime.strptime(date_str, '%Y-%m-%d')
-                amount = float(row['Amount'])
-                t_type = row['Type'].lower()
-                desc = row['Description']
-                cat = row.get('Category', 'General')
-                
-                # Non-negative check for each entry
-                target_acc = Account.query.get(acc_id)
-                current_bal = target_acc.decrypt_all(key).balance
-                new_bal = current_bal + amount if t_type == 'credit' else current_bal - amount
-                
-                if new_bal < 0:
-                    continue # Skip invalid transactions
-                    
-                new_t = Transaction(
-                    account_id=acc_id,
+        account = owned_account(integer(request.form.get('account_id')))
+        try:
+            stream = io.StringIO(request.files['file'].stream.read().decode('utf-8-sig'), newline=None)
+            reader = csv.DictReader(stream, strict=True)
+            if not {'Date', 'Description', 'Amount', 'Type'}.issubset(reader.fieldnames or []):
+                abort(400, 'CSV is missing required columns.')
+            running_balance = balance(account, key)
+            rows = []
+            for row in reader:
+                if len(rows) >= 10000:
+                    abort(400, 'Import at most 10000 rows at a time.')
+                date = datetime.strptime(row['Date'], '%Y-%m-%d')
+                amount = money(row['Amount'])
+                t_type = row['Type'].lower().strip()
+                if t_type not in ('credit', 'debit'):
+                    abort(400, 'Invalid transaction type in CSV.')
+                running_balance += amount if t_type == 'credit' else -amount
+                if running_balance < 0:
+                    abort(400, 'CSV would result in an insufficient balance; nothing imported.')
+                rows.append(Transaction(account_id=account.id, date=date,
                     amount_enc=EncryptionService.encrypt(amount, key),
                     type_enc=EncryptionService.encrypt(t_type, key),
-                    description_enc=EncryptionService.encrypt(desc, key),
-                    category_enc=EncryptionService.encrypt(cat, key),
-                    date=t_date
-                )
-                db.session.add(new_t)
-                target_acc.balance_enc = EncryptionService.encrypt(new_bal, key)
-                count += 1
-            except Exception as e:
-                print(f"Error parsing row: {e}")
-                continue
-                
-        db.session.commit()
-        flash(f'Successfully imported {count} transactions!', 'success')
+                    description_enc=EncryptionService.encrypt(row['Description'], key),
+                    category_enc=EncryptionService.encrypt(row.get('Category') or 'General', key)))
+        except (UnicodeError, csv.Error, ValueError, AttributeError, TypeError):
+            abort(400, 'Invalid CSV; no transactions imported.')
+        if rows:
+            save_balance(account, running_balance, key)
+            db.session.add_all(rows)
+            db.session.commit()
+        flash(f'Successfully imported {len(rows)} transactions!', 'success')
         return redirect(url_for('dashboard'))
-        
-    return render_template('upload.html', accounts=accounts)
+    return render_template('upload.html', accounts=[a.decrypt_all(key) for a in user.accounts])

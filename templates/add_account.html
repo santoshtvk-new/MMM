@@ -5,6 +5,7 @@
     <h3 style="margin-bottom: 25px;">Secure New Bank Account</h3>
     
     <form method="POST">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
             <label>Nickname (e.g. My Savings)</label>
             <input type="text" name="name" required placeholder="Account Nickname">

@@ -5,6 +5,7 @@
     <h3 style="margin-bottom: 25px;">Secure New EMI / SIP</h3>
     
     <form method="POST" action="{{ url_for('add_emi') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
             <label>Select Account for Deduction</label>
             <select name="account_id" required>

@@ -6,7 +6,6 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.fernet import Fernet
 from app import db
-from flask import session
 
 class EncryptionService:
     @staticmethod
@@ -39,11 +38,24 @@ class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     email_hash = db.Column(db.String(128), unique=True, nullable=False) # For lookup
     salt = db.Column(db.LargeBinary(16), nullable=False) # For key derivation
+    key_verifier = db.Column(db.Text, nullable=True) # additive migration; legacy accounts are verified on unlock
     salary_date = db.Column(db.Integer, default=1) # Day of month for financial cycle
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     # Relationships
+    auth_sessions = db.relationship('AuthSession', cascade='all, delete-orphan', backref='user')
     accounts = db.relationship('Account', backref='user', lazy=True, cascade="all, delete-orphan")
+
+class LoginThrottle(db.Model):
+    bucket = db.Column(db.String(64), primary_key=True)
+    window = db.Column(db.Integer, nullable=False)
+    attempts = db.Column(db.Integer, nullable=False)
+
+class AuthSession(db.Model):
+    token_hash = db.Column(db.String(64), primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    wrapped_key = db.Column(db.Text, nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
 
 class Account(db.Model):
     id = db.Column(db.Integer, primary_key=True)
